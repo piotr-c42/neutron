@@ -1,0 +1,42 @@
+---
+features:
+  - |
+    Added a new boolean option ``allow_indirect_floating_ips`` (default
+    ``False``). When enabled, a floating IP may be associated with a fixed IP
+    whose subnet is not directly connected to the router that owns the
+    floating IP external network. The hosting router is selected by walking
+    router-interface subnet adjacency from the fixed IP subnet to a router
+    that has a gateway on the floating IP external network. This supports VPC
+    topologies where dedicated gateway routers reach tenant subnets across a
+    transit network. The default (``False``) preserves the historical
+    behaviour, where a floating IP can only be associated when a single router
+    owns both the internal subnet interface and the external gateway.
+upgrade:
+  - |
+    The new ``allow_indirect_floating_ips`` option defaults to ``False``, so
+    existing deployments are unaffected unless it is explicitly enabled.
+issues:
+  - |
+    ``allow_indirect_floating_ips`` only relaxes the control-plane floating IP
+    association; it does not guarantee a working datapath. When enabled:
+
+    * the hosting router is chosen by router-interface subnet adjacency (not by
+      routes), and if more than one gateway router on the external network is
+      reachable the association is rejected rather than guessed;
+    * reachability still requires the operator to configure routes on every
+      router in the path between the fixed IP subnet and the gateway router;
+    * unlike a directly-connected floating IP, the intermediate routers and
+      their interfaces are not protected against removal, so reconfiguring or
+      deleting them can silently break the floating IP datapath;
+    * the hosting router is selected topologically and is not filtered by
+      project: it is whichever single gateway router is reachable from the
+      fixed IP subnet by router-interface adjacency. This matches the base
+      ``get_router_for_floatingip`` behaviour and preserves the tenant
+      boundary on the virtual machine (a floating IP can still only be
+      associated with a port in the caller's own project). Because a tenant
+      cannot attach a router to another project's subnet, the walk can only
+      leave the caller's fabric through subnets an administrator has
+      deliberately shared (for example a service-owned transit network), so
+      hosting a floating IP on a service-owned gateway router is supported,
+      and reaching an unrelated project's router requires an
+      administrator-created cross-project topology.

@@ -3442,6 +3442,143 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
                 self._get_router_for_floatingip_without_device_owner_check):
             self._test_floatingip_via_router_interface(exc.HTTPCreated.code)
 
+    @contextlib.contextmanager
+    def _indirect_fip_topology(self, ext_net_id, ins_cidr, transit_cidr):
+        """ins -> SUB-GW-R -> transit -> GW-R (gateway on ext_net_id).
+
+        No single router owns both the internal subnet interface and the
+        external gateway, so the strict resolver fails and only the indirect
+        (adjacency) resolver can find the gateway router. Yields
+        (internal_subnet, sub_router_id, gateway_router_id).
+        """
+        with self.subnet(cidr=ins_cidr) as ins, \
+                self.subnet(cidr=transit_cidr) as trs:
+            transit_net_id = trs['subnet']['network_id']
+            sub_r = self._make_router(self.fmt, None)
+            gw_r = self._make_router(self.fmt, None)
+            sub_id = sub_r['router']['id']
+            gw_id = gw_r['router']['id']
+            # SUB-GW-R: internal subnet + transit (no external gateway)
+            self._router_interface_action('add', sub_id,
+                                          ins['subnet']['id'], None)
+            self._router_interface_action('add', sub_id,
+                                          trs['subnet']['id'], None)
+            # GW-R: transit via an explicit port (the transit subnet's gateway
+            # IP is already used by SUB-GW-R, so a second router on the same
+            # subnet must attach by port), plus the external gateway. GW-R is
+            # NOT connected to ins.
+            gw_transit_port = self._make_port(self.fmt, transit_net_id)
+            self._router_interface_action('add', gw_id, None,
+                                          gw_transit_port['port']['id'])
+            self._add_external_gateway_to_router(gw_id, ext_net_id)
+            yield ins, sub_id, gw_id
+
+    def test_indirect_floatingip_disabled_returns_404(self):
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins, _sub_id, _gw_id), \
+                    self.port(subnet=ins) as p:
+                # Default behaviour: no directly-connected router owns both,
+                # so the association is rejected.
+                self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                      port_id=p['port']['id'],
+                                      http_status=exc.HTTPNotFound.code)
+
+    def test_indirect_floatingip_enabled_uses_gateway_router(self):
+        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins, _sub_id, gw_id), \
+                    self.port(subnet=ins) as p:
+                fip = self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                            port_id=p['port']['id'])
+                self.assertEqual(gw_id, fip['floatingip']['router_id'])
+
+    def test_indirect_floatingip_overlapping_cidr_picks_correct_vpc(self):
+        # Two VPCs share the external network and use the SAME internal and
+        # transit CIDRs (distinct subnets). The FIP for a VPC-A port must
+        # resolve to VPC-A's gateway router, never VPC-B's -- adjacency keys
+        # on subnet_id, not CIDR.
+        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins_a, _sa, gw_a), \
+                    self._indirect_fip_topology(
+                        ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        _ins_b, _sb, gw_b), \
+                    self.port(subnet=ins_a) as p:
+                self.assertNotEqual(gw_a, gw_b)
+                fip = self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                            port_id=p['port']['id'])
+                self.assertEqual(gw_a, fip['floatingip']['router_id'])
+
+    def test_indirect_floatingip_two_gateway_routers_is_ambiguous(self):
+        # Two routers own a gateway on the SAME external network and are both
+        # reachable across the transit fabric. Adjacency cannot choose, so the
+        # resolver fails closed (404) rather than guess.
+        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        with self.subnet(cidr='10.0.0.0/24') as exs, \
+                self.subnet(cidr='10.1.0.0/24') as ins, \
+                self.subnet(cidr='198.18.0.0/24') as trs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            transit_net_id = trs['subnet']['network_id']
+            sub_r = self._make_router(self.fmt, None)
+            self._router_interface_action('add', sub_r['router']['id'],
+                                          ins['subnet']['id'], None)
+            self._router_interface_action('add', sub_r['router']['id'],
+                                          trs['subnet']['id'], None)
+            for _ in range(2):
+                gw_r = self._make_router(self.fmt, None)
+                port = self._make_port(self.fmt, transit_net_id)
+                self._router_interface_action('add', gw_r['router']['id'],
+                                              None, port['port']['id'])
+                self._add_external_gateway_to_router(gw_r['router']['id'],
+                                                     ext_net_id)
+            with self.port(subnet=ins) as p:
+                self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                      port_id=p['port']['id'],
+                                      http_status=exc.HTTPNotFound.code)
+
+    def test_indirect_floatingip_lifecycle_protection_gap(self):
+        # Lifecycle of an indirect FIP: the gateway router that HOSTS it is
+        # protected, but the intermediate SUB-GW-R that its datapath depends
+        # on is NOT -- a gap inherent to hosting a FIP on a router that is not
+        # directly connected to the fixed IP's subnet.
+        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins, sub_id, gw_id), \
+                    self.port(subnet=ins) as p:
+                fip = self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                            port_id=p['port']['id'])
+                self.assertEqual(gw_id, fip['floatingip']['router_id'])
+                # Host (gateway) router IS protected: clearing its gateway
+                # while the FIP exists is rejected.
+                self._update('routers', gw_id,
+                             {'router': {'external_gateway_info': {}}},
+                             expected_code=exc.HTTPConflict.code)
+                # GAP: the intermediate SUB-GW-R interface the FIP's datapath
+                # relies on is NOT protected -- removal succeeds, silently
+                # breaking the datapath (the in-use check keys on the FIP's
+                # router_id, which is the gateway router, not SUB-GW-R).
+                self._router_interface_action('remove', sub_id,
+                                              ins['subnet']['id'], None)
+                body = self._show('floatingips', fip['floatingip']['id'])
+                self.assertEqual(gw_id, body['floatingip']['router_id'])
+
     def test_floatingip_delete_router_intf_with_subnet_id_returns_409(self):
         found = False
         with self.floatingip_with_assoc():
