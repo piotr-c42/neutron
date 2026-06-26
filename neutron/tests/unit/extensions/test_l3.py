@@ -3445,6 +3445,108 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
                 self._get_router_for_floatingip_without_device_owner_check):
             self._test_floatingip_via_router_interface(exc.HTTPCreated.code)
 
+    @contextlib.contextmanager
+    def _indirect_fip_topology(self, ext_net_id, ins_cidr, transit_cidr):
+        """ins -> SUB-GW-R -> transit -> GW-R (gateway on ext_net_id).
+
+        No single router owns both the internal subnet interface and the
+        external gateway, so the strict resolver fails and only the indirect
+        (adjacency) resolver can find the gateway router. Yields
+        (internal_subnet, sub_router_id, gateway_router_id).
+        """
+        with self.subnet(cidr=ins_cidr) as ins, \
+                self.subnet(cidr=transit_cidr) as trs:
+            transit_net_id = trs['subnet']['network_id']
+            sub_r = self._make_router(self.fmt, None)
+            gw_r = self._make_router(self.fmt, None)
+            sub_id = sub_r['router']['id']
+            gw_id = gw_r['router']['id']
+            # SUB-GW-R: internal subnet + transit (no external gateway)
+            self._router_interface_action('add', sub_id,
+                                          ins['subnet']['id'], None)
+            self._router_interface_action('add', sub_id,
+                                          trs['subnet']['id'], None)
+            # GW-R: transit via an explicit port (the transit subnet's gateway
+            # IP is already used by SUB-GW-R, so a second router on the same
+            # subnet must attach by port), plus the external gateway. GW-R is
+            # NOT connected to ins.
+            gw_transit_port = self._make_port(self.fmt, transit_net_id)
+            self._router_interface_action('add', gw_id, None,
+                                          gw_transit_port['port']['id'])
+            self._add_external_gateway_to_router(gw_id, ext_net_id)
+            yield ins, sub_id, gw_id
+
+    def _create_floatingip_with_router(self, ext_net_id, port_id, router_id):
+        # Exercise the floating-ip-router extension path directly at the plugin
+        # (the API attribute is settable only when the extension is loaded; the
+        # plugin call validates and honours the explicit router_id).
+        l3_plugin = directory.get_plugin(plugin_constants.L3)
+        ctx = context.get_admin_context()
+        body = {'floatingip': {'floating_network_id': ext_net_id,
+                               'port_id': port_id,
+                               'router_id': router_id,
+                               'project_id': self._project_id,
+                               'description': ''}}
+        return l3_plugin, ctx, body
+
+    def test_explicit_floatingip_router_id_is_honored(self):
+        # Explicit router_id needs no config flag and no adjacency inference.
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins, _sub_id, gw_id), \
+                    self.port(subnet=ins) as p:
+                l3_plugin, ctx, body = self._create_floatingip_with_router(
+                    ext_net_id, p['port']['id'], gw_id)
+                fip = l3_plugin.create_floatingip(ctx, body)
+                self.assertEqual(gw_id, fip['router_id'])
+
+    def test_explicit_floatingip_router_without_gateway_rejected(self):
+        # SUB-GW-R has no gateway on the FIP external network, so it can never
+        # host the FIP -> rejected (the one structural check that is kept).
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
+                        ins, sub_id, _gw_id), \
+                    self.port(subnet=ins) as p:
+                l3_plugin, ctx, body = self._create_floatingip_with_router(
+                    ext_net_id, p['port']['id'], sub_id)
+                self.assertRaises(n_exc.BadRequest,
+                                  l3_plugin.create_floatingip, ctx, body)
+
+    def test_explicit_floatingip_router_id_disambiguates_two_gateways(self):
+        # Where adjacency fails closed (two reachable gateway routers), an
+        # explicit router_id lets the caller name exactly one.
+        with self.subnet(cidr='10.0.0.0/24') as exs, \
+                self.subnet(cidr='10.1.0.0/24') as ins, \
+                self.subnet(cidr='198.18.0.0/24') as trs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            transit_net_id = trs['subnet']['network_id']
+            sub_r = self._make_router(self.fmt, None)
+            self._router_interface_action('add', sub_r['router']['id'],
+                                          ins['subnet']['id'], None)
+            self._router_interface_action('add', sub_r['router']['id'],
+                                          trs['subnet']['id'], None)
+            gw_ids = []
+            for _ in range(2):
+                gw_r = self._make_router(self.fmt, None)
+                port = self._make_port(self.fmt, transit_net_id)
+                self._router_interface_action('add', gw_r['router']['id'],
+                                              None, port['port']['id'])
+                self._add_external_gateway_to_router(gw_r['router']['id'],
+                                                     ext_net_id)
+                gw_ids.append(gw_r['router']['id'])
+            with self.port(subnet=ins) as p:
+                l3_plugin, ctx, body = self._create_floatingip_with_router(
+                    ext_net_id, p['port']['id'], gw_ids[1])
+                fip = l3_plugin.create_floatingip(ctx, body)
+                self.assertEqual(gw_ids[1], fip['router_id'])
+
     def test_floatingip_delete_router_intf_with_subnet_id_returns_409(self):
         found = False
         with self.floatingip_with_assoc():

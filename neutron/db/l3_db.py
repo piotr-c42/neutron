@@ -1337,6 +1337,50 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
             external_network_id=external_network_id,
             port_id=internal_port['id'])
 
+    def _validate_requested_floatingip_router(self, context, router_id,
+                                               internal_port,
+                                               external_network_id):
+        """Validate a hosting router named explicitly on a floating IP.
+
+        Used by the ``floating-ip-router`` extension, where a privileged
+        caller sets ``floatingip.router_id`` directly. Only the minimal,
+        structural invariants are enforced:
+
+        * the router exists and is visible to the caller (so a tenant cannot
+          target another project's router; setting the attribute is also gated
+          by RBAC policy);
+        * the router owns a gateway on the floating IP's external network --
+          otherwise the external IP can never be hosted there (it is not a
+          routing problem; the router has no port on that network at all).
+
+        Whether the router can actually *reach* the fixed IP's subnet is left
+        to the operator (it depends on routes, exactly like the indirect
+        floating IP datapath). This intentionally does not walk subnet
+        adjacency: with an explicit router id there is nothing to
+        disambiguate. The caller is responsible for naming the correct router
+        and for configuring the routes that make the datapath work.
+        """
+        # Exists and visible to the caller (raises RouterNotFound otherwise).
+        self._get_router(context, router_id)
+
+        RouterPort = l3_models.RouterPort
+        has_gateway = (context.session.query(RouterPort.router_id).
+                       select_from(RouterPort).
+                       join(RouterPort.port).
+                       filter(RouterPort.router_id == router_id,
+                              models_v2.Port.network_id == external_network_id,
+                              models_v2.Port.device_owner ==
+                              DEVICE_OWNER_ROUTER_GW))
+        if not context.session.query(has_gateway.exists()).scalar():
+            msg = (_("Router %(router)s cannot host a floating IP from "
+                     "external network %(network)s for port %(port)s: the "
+                     "router has no gateway on that network.") %
+                   {'router': router_id,
+                    'network': external_network_id,
+                    'port': internal_port['id']})
+            raise n_exc.BadRequest(resource='floatingip', msg=msg)
+        return router_id
+
     def _port_ipv4_fixed_ips(self, port):
         return [ip for ip in port['fixed_ips']
                 if netaddr.IPAddress(ip['ip_address']).version == 4]
@@ -1401,9 +1445,17 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
         (internal_port, internal_subnet_id,
          internal_ip_address) = self._internal_fip_assoc_data(
              context, fip, floatingip_obj.project_id)
-        router_id = self._get_router_for_floatingip(
-            context, internal_port,
-            internal_subnet_id, floatingip_obj.floating_network_id)
+        requested_router_id = fip.get('router_id')
+        if requested_router_id:
+            # The hosting router was named explicitly (floating-ip-router
+            # extension). Validate it rather than infer one.
+            router_id = self._validate_requested_floatingip_router(
+                context, requested_router_id, internal_port,
+                floatingip_obj.floating_network_id)
+        else:
+            router_id = self._get_router_for_floatingip(
+                context, internal_port,
+                internal_subnet_id, floatingip_obj.floating_network_id)
 
         if self.is_router_distributed(context, router_id):
             if not plugin_utils.can_port_be_bound_to_virtual_bridge(
