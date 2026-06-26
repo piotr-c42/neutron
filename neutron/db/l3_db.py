@@ -39,6 +39,7 @@ from neutron_lib.plugins import utils as plugin_utils
 from neutron_lib import rpc as n_rpc
 from neutron_lib.services import base as base_services
 from neutron_lib.services.qos import constants as qos_const
+from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_utils import uuidutils
 from sqlalchemy import orm
@@ -49,6 +50,7 @@ from neutron.api.rpc.agentnotifiers import l3_rpc_agent_api
 from neutron.common import ipv6_utils
 from neutron.common.ovn import utils as ovn_utils
 from neutron.common import utils
+from neutron.conf.db import l3_fip_indirect
 from neutron.db import _utils as db_utils
 from neutron.db import l3_attrs_db
 from neutron.db.models import l3 as l3_models
@@ -67,6 +69,8 @@ from neutron.objects import subnet as subnet_obj
 from neutron import worker as neutron_worker
 
 LOG = logging.getLogger(__name__)
+
+l3_fip_indirect.register_db_l3_fip_indirect_opts()
 
 
 DEVICE_OWNER_HA_REPLICATED_INT = constants.DEVICE_OWNER_HA_REPLICATED_INT
@@ -1332,10 +1336,113 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
         if first_router_id:
             return first_router_id
 
+        # No router is directly connected to both the internal subnet and the
+        # floating IP external network. When indirect floating IPs are enabled,
+        # fall back to a router that owns a gateway on the external network and
+        # is reachable from the internal subnet across the transit topology
+        # (e.g. a VPC gateway router). NOTE: this only selects a hosting router
+        # for the control-plane association; a working datapath additionally
+        # requires routes configured on every router in the path, and the
+        # intermediate routers are not protected against later removal.
+        if cfg.CONF.allow_indirect_floating_ips:
+            router_id = self._get_indirect_router_for_floatingip(
+                context, internal_subnet, external_network_id)
+            if router_id:
+                return router_id
+
         raise l3_exc.ExternalGatewayForFloatingIPNotFound(
             subnet_id=internal_subnet['id'],
             external_network_id=external_network_id,
             port_id=internal_port['id'])
+
+    def _get_indirect_router_for_floatingip(self, context, internal_subnet,
+                                            external_network_id):
+        """Find a router to host a FIP for a not-directly-connected subnet.
+
+        Walk the router/subnet adjacency graph outward from the internal
+        subnet -- following router *interface* ports and keying on globally
+        unique subnet ids -- until reaching routers that own a gateway on the
+        floating IP's external network. Because adjacency is resolved by
+        subnet id (not CIDR), subnets with the same CIDR in other VPCs are
+        never confused, and the walk never crosses into another VPC (it spans
+        only the internal/transit fabric reachable from this subnet; the
+        external network is attached via a gateway port, which is not
+        traversed). The fixed IP's traffic can reach such a gateway router
+        across the transit network, so the FIP can be SNATed there even though
+        the subnet is not directly connected (validated with ovn-trace; the
+        OVN NAT match keys on the fixed IP and the VM port's chassis
+        residence, not on a directly connected subnet).
+
+        Returns the router id only when exactly one such gateway router is
+        reachable; otherwise None -- no match, or a genuinely ambiguous
+        topology (e.g. two VPCs sharing a transit subnet) -- so the caller
+        raises the usual ``ExternalGatewayForFloatingIPNotFound`` rather than
+        guess.
+
+        Selection is topological and is not filtered by project (as in the
+        base ``get_router_for_floatingip``); the tenant boundary is enforced
+        on the fixed IP port, not here. Because a tenant cannot attach a
+        router to another project's subnet, the walk only leaves the caller's
+        fabric through administrator-shared subnets (e.g. a service-owned
+        transit network), which is what allows a floating IP to be hosted on a
+        service-owned gateway router.
+        """
+        session = context.session
+        RouterPort = l3_models.RouterPort
+        intf_owners = constants.ROUTER_INTERFACE_OWNERS
+
+        def _routers_on_subnet(subnet_id):
+            query = (session.query(RouterPort.router_id).
+                     select_from(RouterPort).
+                     join(RouterPort.port).
+                     join(models_v2.Port.fixed_ips).
+                     filter(models_v2.IPAllocation.subnet_id == subnet_id,
+                            RouterPort.port_type.in_(intf_owners)).
+                     distinct())
+            return {router_id for (router_id,) in query}
+
+        def _interface_subnets_of_router(router_id):
+            query = (session.query(models_v2.IPAllocation.subnet_id).
+                     select_from(RouterPort).
+                     join(RouterPort.port).
+                     join(models_v2.Port.fixed_ips).
+                     filter(RouterPort.router_id == router_id,
+                            RouterPort.port_type.in_(intf_owners)).
+                     distinct())
+            return {subnet_id for (subnet_id,) in query}
+
+        def _router_has_external_gateway(router_id):
+            query = (session.query(RouterPort.router_id).
+                     select_from(RouterPort).
+                     join(RouterPort.port).
+                     filter(RouterPort.router_id == router_id,
+                            models_v2.Port.network_id == external_network_id,
+                            models_v2.Port.device_owner ==
+                            DEVICE_OWNER_ROUTER_GW))
+            return session.query(query.exists()).scalar()
+
+        gateway_routers = set()
+        visited_routers = set()
+        visited_subnets = {internal_subnet['id']}
+        frontier_subnets = {internal_subnet['id']}
+        while frontier_subnets:
+            routers = set()
+            for subnet_id in frontier_subnets:
+                routers |= _routers_on_subnet(subnet_id)
+            routers -= visited_routers
+            visited_routers |= routers
+
+            next_subnets = set()
+            for router_id in routers:
+                if _router_has_external_gateway(router_id):
+                    gateway_routers.add(router_id)
+                next_subnets |= _interface_subnets_of_router(router_id)
+            frontier_subnets = next_subnets - visited_subnets
+            visited_subnets |= next_subnets
+
+        if len(gateway_routers) == 1:
+            return gateway_routers.pop()
+        return None
 
     def _port_ipv4_fixed_ips(self, port):
         return [ip for ip in port['fixed_ips']
