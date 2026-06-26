@@ -107,6 +107,7 @@ from neutron_lib.api.definitions import vpn
 from neutron_lib.api.definitions import vpn_endpoint_groups
 from neutron_lib import constants
 
+from neutron.extensions import floatingip_router
 from neutron.extensions import quotasv2_detail
 from neutron.extensions import security_groups_default_rules
 
@@ -118,6 +119,7 @@ from neutron.extensions import security_groups_default_rules
 # doc/source/admin/ovn/features.rst and the current release note.
 ML2_SUPPORTED_API_EXTENSIONS_OVN_L3 = [
     l3.ALIAS,
+    floatingip_router.ALIAS,
     extraroute.ALIAS,
     extraroute_atomic.ALIAS,
     l3_ext_gw_mode.ALIAS,

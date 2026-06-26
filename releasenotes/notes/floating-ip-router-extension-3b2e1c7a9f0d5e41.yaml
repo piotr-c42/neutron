@@ -1,0 +1,28 @@
+---
+features:
+  - |
+    Added the ``floating-ip-router`` API extension, which makes the floating
+    IP ``router_id`` attribute settable on create and update (it is otherwise a
+    read-only, computed attribute). A privileged caller (for example a VPC
+    controller) can name the router that hosts the floating IP's NAT explicitly
+    when the floating IP is associated, instead of relying on a directly
+    connected router being inferred. This supports topologies where the fixed
+    IP subnet is reached from the gateway router across a transit network.
+
+    Setting ``router_id`` is gated by the new
+    ``create_floatingip:router_id`` and ``update_floatingip:router_id`` RBAC
+    policies (project member or admin by default). A non-admin caller may only
+    name a router in its own project; the named router is also validated to
+    exist and to own a gateway on the floating IP's external network. Reaching
+    the fixed IP subnet remains the operator's responsibility (routes).
+issues:
+  - |
+    The ``floating-ip-router`` extension validates only that the named router
+    owns a gateway on the floating IP's external network; it does not verify
+    that the router can reach the fixed IP subnet. As with any floating IP
+    hosted on a router that is not directly connected to the fixed IP, a
+    working datapath requires routes configured on every router in the path,
+    and intermediate routers are not protected against removal. The caller is
+    responsible for naming the correct router (in particular, with overlapping
+    subnet CIDRs across VPCs, for naming the router that actually serves the
+    fixed IP's subnet).
