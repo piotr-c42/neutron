@@ -1336,14 +1336,15 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
             return first_router_id
 
         # No router is directly connected to both the internal subnet and the
-        # floating IP external network. When indirect floating IPs are enabled,
-        # fall back to a router that owns a gateway on the external network and
-        # is reachable from the internal subnet across the transit topology
+        # floating IP external network. When indirect floating IPs are enabled
+        # (max_indirect_fip_hops > 0), fall back to a router that owns a
+        # gateway on the external network and is reachable from the internal
+        # subnet across the transit topology within the configured hop bound
         # (e.g. a VPC gateway router). NOTE: this only selects a hosting router
         # for the control-plane association; a working datapath additionally
         # requires routes configured on every router in the path, and the
         # intermediate routers are not protected against later removal.
-        if cfg.CONF.allow_indirect_floating_ips:
+        if cfg.CONF.max_indirect_fip_hops:
             router_id = self._get_indirect_router_for_floatingip(
                 context, internal_subnet, external_network_id)
             if router_id:
@@ -1373,10 +1374,19 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
         residence, not on a directly connected subnet).
 
         Returns the router id only when exactly one such gateway router is
-        reachable; otherwise None -- no match, or a genuinely ambiguous
-        topology (e.g. two VPCs sharing a transit subnet) -- so the caller
-        raises the usual ``ExternalGatewayForFloatingIPNotFound`` rather than
-        guess.
+        reachable within ``max_indirect_fip_hops`` intermediate routers of the
+        fixed IP subnet; otherwise None -- no match within the bound, or a
+        genuinely ambiguous topology (e.g. two VPCs sharing a transit
+        subnet) -- so the caller raises the usual
+        ``ExternalGatewayForFloatingIPNotFound`` rather than guess.
+
+        The walk is bounded to ``max_indirect_fip_hops`` hops, where a hop is
+        one intermediate router crossed via a transit subnet (a gateway router
+        directly connected to the fixed IP subnet is 0 hops and is already
+        handled by the strict resolver, so this fallback only applies from 1
+        hop out). Bounding the radius keeps peered VPCs or redundant gateway
+        routers several hops away from being pulled into the search and turning
+        every association ambiguous.
 
         Selection is topological and is not filtered by project (as in the
         base ``get_router_for_floatingip``); the tenant boundary is enforced
@@ -1389,6 +1399,7 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
         session = context.session
         RouterPort = l3_models.RouterPort
         intf_owners = constants.ROUTER_INTERFACE_OWNERS
+        max_hops = cfg.CONF.max_indirect_fip_hops
 
         def _routers_on_subnet(subnet_id):
             query = (session.query(RouterPort.router_id).
@@ -1424,6 +1435,7 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
         visited_routers = set()
         visited_subnets = {internal_subnet['id']}
         frontier_subnets = {internal_subnet['id']}
+        hops_done = 0
         while frontier_subnets:
             routers = set()
             for subnet_id in frontier_subnets:
@@ -1431,10 +1443,16 @@ class L3_NAT_dbonly_mixin(l3.RouterPluginBase,
             routers -= visited_routers
             visited_routers |= routers
 
-            next_subnets = set()
             for router_id in routers:
                 if _router_has_external_gateway(router_id):
                     gateway_routers.add(router_id)
+
+            if hops_done >= max_hops:
+                break
+            hops_done += 1
+
+            next_subnets = set()
+            for router_id in routers:
                 next_subnets |= _interface_subnets_of_router(router_id)
             frontier_subnets = next_subnets - visited_subnets
             visited_subnets |= next_subnets

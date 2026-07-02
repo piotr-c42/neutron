@@ -3481,14 +3481,15 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
                     ext_net_id, '10.1.0.0/24', '198.18.0.0/24') as (
                         ins, _sub_id, _gw_id), \
                     self.port(subnet=ins) as p:
-                # Default behaviour: no directly-connected router owns both,
-                # so the association is rejected.
+                # Default behaviour (max_indirect_fip_hops=0): no
+                # directly-connected router owns both, and indirect resolution
+                # is disabled, so the association is rejected.
                 self._make_floatingip(self.fmt, network_id=ext_net_id,
                                       port_id=p['port']['id'],
                                       http_status=exc.HTTPNotFound.code)
 
     def test_indirect_floatingip_enabled_uses_gateway_router(self):
-        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        cfg.CONF.set_override('max_indirect_fip_hops', 1)
         with self.subnet(cidr='10.0.0.0/24') as exs:
             ext_net_id = exs['subnet']['network_id']
             self._set_net_external(ext_net_id)
@@ -3505,7 +3506,7 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
         # transit CIDRs (distinct subnets). The FIP for a VPC-A port must
         # resolve to VPC-A's gateway router, never VPC-B's -- adjacency keys
         # on subnet_id, not CIDR.
-        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        cfg.CONF.set_override('max_indirect_fip_hops', 1)
         with self.subnet(cidr='10.0.0.0/24') as exs:
             ext_net_id = exs['subnet']['network_id']
             self._set_net_external(ext_net_id)
@@ -3525,7 +3526,7 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
         # Two routers own a gateway on the SAME external network and are both
         # reachable across the transit fabric. Adjacency cannot choose, so the
         # resolver fails closed (404) rather than guess.
-        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        cfg.CONF.set_override('max_indirect_fip_hops', 1)
         with self.subnet(cidr='10.0.0.0/24') as exs, \
                 self.subnet(cidr='10.1.0.0/24') as ins, \
                 self.subnet(cidr='198.18.0.0/24') as trs:
@@ -3554,7 +3555,7 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
         # protected, but the intermediate SUB-GW-R that its datapath depends
         # on is NOT -- a gap inherent to hosting a FIP on a router that is not
         # directly connected to the fixed IP's subnet.
-        cfg.CONF.set_override('allow_indirect_floating_ips', True)
+        cfg.CONF.set_override('max_indirect_fip_hops', 1)
         with self.subnet(cidr='10.0.0.0/24') as exs:
             ext_net_id = exs['subnet']['network_id']
             self._set_net_external(ext_net_id)
@@ -3578,6 +3579,73 @@ class L3NatTestCaseBase(L3NatTestCaseMixin):
                                               ins['subnet']['id'], None)
                 body = self._show('floatingips', fip['floatingip']['id'])
                 self.assertEqual(gw_id, body['floatingip']['router_id'])
+
+    @contextlib.contextmanager
+    def _indirect_fip_topology_2hop(self, ext_net_id, ins_cidr,
+                                    transit1_cidr, transit2_cidr):
+        """ins -> R1 -> t1 -> R2 -> t2 -> GW-R (gateway on ext_net_id).
+
+        The gateway router is two intermediate routers (two transit hops) away
+        from the fixed IP subnet, so it is only reachable with
+        max_indirect_fip_hops >= 2. Yields (internal_subnet, gw_router_id).
+        """
+        with self.subnet(cidr=ins_cidr) as ins, \
+                self.subnet(cidr=transit1_cidr) as t1, \
+                self.subnet(cidr=transit2_cidr) as t2:
+            t1_net_id = t1['subnet']['network_id']
+            t2_net_id = t2['subnet']['network_id']
+            r1_id = self._make_router(self.fmt, None)['router']['id']
+            r2_id = self._make_router(self.fmt, None)['router']['id']
+            gw_id = self._make_router(self.fmt, None)['router']['id']
+            # R1: internal subnet + transit1 (no external gateway).
+            self._router_interface_action('add', r1_id,
+                                          ins['subnet']['id'], None)
+            self._router_interface_action('add', r1_id,
+                                          t1['subnet']['id'], None)
+            # R2: transit1 (by port, t1 gateway IP taken by R1) + transit2.
+            r2_t1_port = self._make_port(self.fmt, t1_net_id)
+            self._router_interface_action('add', r2_id, None,
+                                          r2_t1_port['port']['id'])
+            self._router_interface_action('add', r2_id,
+                                          t2['subnet']['id'], None)
+            # GW-R: transit2 (by port, t2 gateway IP taken by R2) + external
+            # gateway. GW-R is NOT connected to ins or transit1.
+            gw_t2_port = self._make_port(self.fmt, t2_net_id)
+            self._router_interface_action('add', gw_id, None,
+                                          gw_t2_port['port']['id'])
+            self._add_external_gateway_to_router(gw_id, ext_net_id)
+            yield ins, gw_id
+
+    def test_indirect_floatingip_hop_limit_rejects_beyond_radius(self):
+        # The gateway router is two hops away; with max_indirect_fip_hops=1 it
+        # is outside the search radius, so the association is rejected rather
+        # than reaching across an unbounded transit fabric.
+        cfg.CONF.set_override('max_indirect_fip_hops', 1)
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology_2hop(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24',
+                    '198.19.0.0/24') as (ins, _gw_id), \
+                    self.port(subnet=ins) as p:
+                self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                      port_id=p['port']['id'],
+                                      http_status=exc.HTTPNotFound.code)
+
+    def test_indirect_floatingip_hop_limit_allows_within_radius(self):
+        # Same two-hop topology, but max_indirect_fip_hops=2 brings the gateway
+        # router within the search radius, so the FIP resolves to it.
+        cfg.CONF.set_override('max_indirect_fip_hops', 2)
+        with self.subnet(cidr='10.0.0.0/24') as exs:
+            ext_net_id = exs['subnet']['network_id']
+            self._set_net_external(ext_net_id)
+            with self._indirect_fip_topology_2hop(
+                    ext_net_id, '10.1.0.0/24', '198.18.0.0/24',
+                    '198.19.0.0/24') as (ins, gw_id), \
+                    self.port(subnet=ins) as p:
+                fip = self._make_floatingip(self.fmt, network_id=ext_net_id,
+                                            port_id=p['port']['id'])
+                self.assertEqual(gw_id, fip['floatingip']['router_id'])
 
     def test_floatingip_delete_router_intf_with_subnet_id_returns_409(self):
         found = False
