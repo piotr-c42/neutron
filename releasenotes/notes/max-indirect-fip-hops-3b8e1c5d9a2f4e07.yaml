@@ -1,0 +1,54 @@
+---
+features:
+  - |
+    Added a new integer option ``max_indirect_fip_hops`` (default ``0``). When
+    set to a positive value, a floating IP may be associated with a fixed IP
+    whose subnet is not directly connected to the router that owns the floating
+    IP external network. The hosting router is selected by walking
+    router-interface subnet adjacency outward from the fixed IP subnet, bounded
+    to at most ``max_indirect_fip_hops`` intermediate routers (transit hops), to
+    a router that has a gateway on the floating IP external network. A value of
+    ``1`` allows the gateway router to be reached across one transit network,
+    ``2`` across two, and so on. This supports VPC topologies where dedicated
+    gateway routers reach tenant subnets across a transit network, while the hop
+    bound keeps the search from ranging across an unbounded fabric. The default
+    (``0``) disables indirect floating IPs entirely and preserves the historical
+    behaviour, where a floating IP can only be associated when a single router
+    owns both the internal subnet interface and the external gateway.
+upgrade:
+  - |
+    The new ``max_indirect_fip_hops`` option defaults to ``0`` (indirect
+    floating IPs disabled), so existing deployments are unaffected unless it is
+    explicitly set to a positive value.
+issues:
+  - |
+    ``max_indirect_fip_hops`` only relaxes the control-plane floating IP
+    association; it does not guarantee a working datapath. When set to a
+    positive value:
+
+    * the hosting router is chosen by bounded router-interface subnet adjacency
+      (not by routes), and if more than one gateway router on the external
+      network is reachable within the hop bound the association is rejected
+      rather than guessed;
+    * reachability still requires the operator to configure routes on every
+      router in the path between the fixed IP subnet and the gateway router;
+    * unlike a directly-connected floating IP, the intermediate routers and
+      their interfaces are not protected against removal, so reconfiguring or
+      deleting them can silently break the floating IP datapath;
+    * the hosting router is selected topologically and is not filtered by
+      project: it is whichever single gateway router is reachable from the
+      fixed IP subnet by router-interface adjacency within the hop bound. This
+      matches the base ``get_router_for_floatingip`` behaviour and preserves the
+      tenant boundary on the virtual machine (a floating IP can still only be
+      associated with a port in the caller's own project). Because a tenant
+      cannot attach a router to another project's subnet, the walk can only
+      leave the caller's fabric through subnets an administrator has
+      deliberately shared (for example a service-owned transit network), so
+      hosting a floating IP on a service-owned gateway router is supported, and
+      reaching an unrelated project's router requires an administrator-created
+      cross-project topology. Keeping ``max_indirect_fip_hops`` small bounds
+      this topological blast radius: a peered VPC or a redundant gateway router
+      several hops away cannot be pulled into the search and turn every
+      association ambiguous.
+</content>
+</invoke>
